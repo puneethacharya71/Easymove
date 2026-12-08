@@ -1,0 +1,689 @@
+     1→"use client";
+     2→/**
+     3→ * Interactive Exercise Player.
+     4→ *  - Smart check-in BEFORE (stop-on-pain) and AFTER each exercise
+     5→ *  - Start / pause / resume session timer
+     6→ *  - Repetition counter, hold timer, rest timer between sets
+     7→ *  - Previous / next exercise within today's plan
+     8→ *  - Reads instructions aloud with browser text-to-speech
+     9→ *  - Saves completed sessions
+    10→ *
+    11→ * SAFETY: reporting "Too painful" stops the session, records the feedback and
+    12→ * advises contacting the physiotherapist. EasyMove NEVER recommends another
+    13→ * exercise and NEVER changes a rehabilitation plan on its own.
+    14→ */
+    15→import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+    16→import Link from "next/link";
+    17→import { useParams, useRouter, useSearchParams } from "next/navigation";
+    18→import {
+    19→  ArrowLeft, ArrowRight, Play, Pause, RotateCcw, Volume2, VolumeX,
+    20→  CheckCircle2, Minus, Plus, Save, Timer as TimerIcon, Coffee, Hourglass,
+    21→  Loader2, PhoneCall, PartyPopper, HeartCrack, HeartHandshake, BatteryLow, Meh, Smile,
+    22→} from "lucide-react";
+    23→import { AppShell } from "@/components/layout/AppShell";
+    24→import { RouteGuard } from "@/lib/auth/RouteGuard";
+    25→import { ExerciseIllustration } from "@/components/exercises/ExerciseIllustration";
+    26→import { Badge, Button, Card, Field, Modal, Textarea, SectionTitle } from "@/components/ui/kit";
+    27→import { useAuth } from "@/lib/auth/AuthProvider";
+    28→import { useA11y } from "@/lib/a11y/A11yProvider";
+    29→import { activeDb } from "@/lib/db/dexie";
+    30→import { useLiveQuery } from "@/lib/db/useQuery";
+    31→import { logSession } from "@/lib/db/repositories/sessions";
+    32→import { todayExercises, type TodayItem } from "@/lib/db/repositories/plans";
+    33→import { addCheckIn, linkCheckInToSession, FEELING_PAIN_HINT } from "@/lib/db/repositories/checkins";
+    34→import { formatDuration, cn } from "@/lib/utils";
+    35→import type { AssignedExercise, CheckInFeeling, Exercise, SessionStatus } from "@/types/database";
+    36→
+    37→const FEELING_OPTIONS: Array<{
+    38→  key: CheckInFeeling; label: string; desc: string; icon: React.ReactNode; classes: string;
+    39→}> = [
+    40→  { key: "comfortable", label: "Comfortable", desc: "Ready to go", icon: <Smile size={26} />, classes: "border-mint bg-mint-soft text-mint-dark" },
+    41→  { key: "a-little-tired", label: "A little tired", desc: "Low energy but okay", icon: <BatteryLow size={26} />, classes: "border-sky bg-sky-soft text-sky-dark" },
+    42→  { key: "mild-discomfort", label: "Mild discomfort", desc: "Manageable, slight ache", icon: <Meh size={26} />, classes: "border-peach bg-peach-soft text-peach" },
+    43→  { key: "too-painful", label: "Too painful", desc: "I cannot do this now", icon: <HeartCrack size={26} />, classes: "border-red-300 bg-red-50 text-red-600" },
+    44→  { key: "need-assistance", label: "Need assistance", desc: "I need someone to help", icon: <HeartHandshake size={26} />, classes: "border-lavender bg-lavender-soft text-lavender-dark" },
+    45→];
+    46→
+    47→function mmss(total: number) {
+    48→  const m = Math.floor(total / 60);
+    49→  const s = total % 60;
+    50→  return `${m}:${`${s}`.padStart(2, "0")}`;
+    51→}
+    52→
+    53→function Player() {
+    54→  const { id } = useParams<{ id: string }>();
+    55→  const search = useSearchParams();
+    56→  const router = useRouter();
+    57→  const { user } = useAuth();
+    58→  const a11y = useA11y();
+    59→  const assignmentId = search.get("a") ?? undefined;
+    60→
+    61→  const exercise = useLiveQuery<Exercise | undefined>(
+    62→    () => activeDb().exercises.get(id as string), [id]
+    63→  );
+    64→  const assignment = useLiveQuery<AssignedExercise | undefined>(async () => {
+    65→    if (!assignmentId) return undefined;
+    66→    return activeDb().assigned_exercises.get(assignmentId);
+    67→  }, [assignmentId]);
+    68→  const todayList = useLiveQuery<TodayItem[]>(
+    69→    async () => { if (!user) return []; return todayExercises(user.id); },
+    70→    [user], [] as TodayItem[]
+    71→  );
+    72→
+    73→  const targetSets = assignment?.sets ?? exercise?.default_sets ?? 1;
+    74→  const targetReps = assignment?.reps ?? exercise?.default_reps ?? 1;
+    75→  const holdSec = assignment?.hold_seconds ?? 0;
+    76→  const restSec = exercise?.default_rest_sec ?? 30;
+    77→
+    78→  const neighbours = useMemo(() => {
+    79→    const list = todayList ?? [];
+    80→    const current = list.findIndex(
+    81→      (item) => item.exercise.id === id && (!assignmentId || item.assignment.id === assignmentId)
+    82→    );
+    83→    const fallback = current >= 0 ? current : list.findIndex((t) => t.exercise.id === id);
+    84→    const idx = fallback;
+    85→    return {
+    86→      prev: idx > 0 ? list[idx - 1] : undefined,
+    87→      next: idx >= 0 && idx < list.length - 1 ? list[idx + 1] : undefined,
+    88→      position: idx >= 0 ? `${idx + 1} of ${list.length}` : undefined,
+    89→    };
+    90→  }, [todayList, id, assignmentId]);
+    91→
+    92→  const [phase, setPhase] = useState<
+    93→    "checkin-pre" | "player" | "checkin-post" | "stopped" | "stopped-post" | "save" | "done"
+    94→  >("checkin-pre");
+    95→  const [preFeeling, setPreFeeling] = useState<CheckInFeeling | null>(null);
+    96→  const [postFeeling, setPostFeeling] = useState<CheckInFeeling | null>(null);
+    97→
+    98→  const [running, setRunning] = useState(false);
+    99→  const [elapsed, setElapsed] = useState(0);
+   100→  const [stepIndex, setStepIndex] = useState(0);
+   101→  const [reps, setReps] = useState(0);
+   102→  const [sets, setSets] = useState(1);
+   103→  const [holdLeft, setHoldLeft] = useState<number | null>(null);
+   104→  const [restLeft, setRestLeft] = useState<number | null>(null);
+   105→  const [voiceOn, setVoiceOn] = useState(true);
+   106→  const [confirmLeave, setConfirmLeave] = useState<(() => void) | null>(null);
+   107→
+   108→  const [pain, setPain] = useState(1);
+   109→  const [difficulty, setDifficulty] = useState(3);
+   110→  const [status, setStatus] = useState<SessionStatus>("completed");
+   111→  const [note, setNote] = useState("");
+   112→  const [saving, setSaving] = useState(false);
+   113→
+   114→  const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
+   115→
+   116→  const speakDirect = useCallback((text: string, interrupt = true) => {
+   117→    if (!voiceOn || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+   118→    if (interrupt) window.speechSynthesis.cancel();
+   119→    const u = new SpeechSynthesisUtterance(text);
+   120→    u.rate = 0.92; u.pitch = 1; u.lang = "en-IN";
+   121→    window.speechSynthesis.speak(u);
+   122→  }, [voiceOn]);
+   123→
+   124→  const stopSpeech = useCallback(() => {
+   125→    if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel();
+   126→  }, []);
+   127→
+   128→  useEffect(() => () => stopSpeech(), [stopSpeech]);
+   129→
+   130→  function readCurrentStep() {
+   131→    if (!exercise) return;
+   132→    const step = exercise.instructions[stepIndex];
+   133→    if (step) speakDirect(`Step ${stepIndex + 1} of ${exercise.instructions.length}. ${step}`);
+   134→  }
+   135→
+   136→  function readAllSteps() {
+   137→    if (!exercise) return;
+   138→    speakDirect(
+   139→      `${exercise.name}. Starting position: ${exercise.starting_position ?? ""} ` +
+   140→        exercise.instructions.map((s, i) => `Step ${i + 1}. ${s}`).join(" ") +
+   141→        ` Breathe: ${exercise.breathing_guidance ?? "breathe normally"}.`
+   142→    );
+   143→  }
+   144→
+   145→  useEffect(() => {
+   146→    if (phase !== "player") return;
+   147→    if (running) {
+   148→      tickRef.current = setInterval(() => {
+   149→        setElapsed((e) => e + 1);
+   150→        setHoldLeft((h) => {
+   151→          if (h === null) return null;
+   152→          if (h <= 1) { speakDirect("Hold complete, well done."); return null; }
+   153→          return h - 1;
+   154→        });
+   155→        setRestLeft((r) => {
+   156→          if (r === null) return null;
+   157→          if (r <= 1) { speakDirect("Rest over. Continue when you are ready."); return null; }
+   158→          return r - 1;
+   159→        });
+   160→      }, 1000);
+   161→    }
+   162→    return () => { if (tickRef.current) clearInterval(tickRef.current); };
+   163→  }, [running, phase, speakDirect]);
+   164→
+   165→  function toggleRun() {
+   166→    if (!exercise) return;
+   167→    if (running) {
+   168→      setRunning(false); stopSpeech(); a11y.speak("Paused");
+   169→    } else {
+   170→      setRunning(true);
+   171→      if (elapsed === 0) {
+   172→        speakDirect(`Starting ${exercise.name}. Step 1: ${exercise.instructions[0]}. ${exercise.breathing_guidance ?? ""}`);
+   173→      } else { a11y.speak("Resumed"); }
+   174→    }
+   175→  }
+   176→
+   177→  function resetAll() {
+   178→    setRunning(false); setElapsed(0); setStepIndex(0); setReps(0); setSets(1);
+   179→    setHoldLeft(null); setRestLeft(null); stopSpeech();
+   180→  }
+   181→
+   182→  function goStep(delta: number) {
+   183→    if (!exercise) return;
+   184→    const next = Math.min(Math.max(stepIndex + delta, 0), exercise.instructions.length - 1);
+   185→    setStepIndex(next);
+   186→    speakDirect(`Step ${next + 1}. ${exercise.instructions[next]}`);
+   187→  }
+   188→
+   189→  function addRep() {
+   190→    const next = Math.min(reps + 1, targetReps);
+   191→    setReps(next);
+   192→    if (holdSec > 0) { setHoldLeft(holdSec); speakDirect("Hold"); }
+   193→    if (next === targetReps) {
+   194→      speakDirect(`Set ${sets} complete. Well done.`);
+   195→      setRunning(false);
+   196→    }
+   197→  }
+   198→
+   199→  function completeSet() {
+   200→    setRunning(false);
+   201→    if (sets < targetSets) {
+   202→      setRestLeft(restSec);
+   203→      speakDirect(`Set ${sets} finished. Rest for ${restSec} seconds.`);
+   204→    } else {
+   205→      speakDirect("All sets complete. Tap finish to save your session.");
+   206→    }
+   207→  }
+   208→
+   209→  function startNextSet() {
+   210→    setRestLeft(null);
+   211→    setReps(0);
+   212→    setSets((s) => Math.min(s + 1, targetSets));
+   213→    setRunning(true);
+   214→  }
+   215→
+   216→  function goToExercise(target: TodayItem) {
+   217→    const url = `/patient/exercises/${target.exercise.id}/play?a=${target.assignment.id}`;
+   218→    if (elapsed > 0 && phase === "player") setConfirmLeave(() => () => router.replace(url));
+   219→    else router.replace(url);
+   220→  }
+   221→
+   222→  async function submitPreCheckIn(feeling: CheckInFeeling) {
+   223→    if (!user || !exercise) return;
+   224→    setPreFeeling(feeling);
+   225→    if (feeling === "too-painful") {
+   226→      await addCheckIn({ patient_id: user.id, exercise_id: exercise.id, stage: "pre", feeling });
+   227→      stopSpeech();
+   228→      setPhase("stopped");
+   229→      return;
+   230→    }
+   231→    setPain(FEELING_PAIN_HINT[feeling]);
+   232→    setPhase("player");
+   233→  }
+   234→
+   235→  async function submitPostCheckIn(feeling: CheckInFeeling) {
+   236→    if (!user || !exercise) return;
+   237→    setPostFeeling(feeling);
+   238→    if (feeling === "too-painful") {
+   239→      setPain(9); setStatus("partial");
+   240→      await saveSession(feeling, true);
+   241→      setPhase("stopped-post");
+   242→      return;
+   243→    }
+   244→    setPain(FEELING_PAIN_HINT[feeling]);
+   245→    setPhase("save");
+   246→  }
+   247→
+   248→  async function saveSession(feeling?: CheckInFeeling, flagged = false) {
+   249→    if (!user || !exercise) return;
+   250→    setSaving(true);
+   251→    try {
+   252→      const activePlan = await activeDb()
+   253→        .rehabilitation_plans.where("patient_id").equals(user.id).toArray()
+   254→        .then((plans) => plans.find((p) => p.status === "active"));
+   255→
+   256→      const preRecord = preFeeling
+   257→        ? await addCheckIn({ patient_id: user.id, exercise_id: exercise.id, stage: "pre", feeling: preFeeling })
+   258→        : null;
+   259→      const postRecord = feeling
+   260→        ? await addCheckIn({ patient_id: user.id, exercise_id: exercise.id, stage: "post", feeling })
+   261→        : null;
+   262→
+   263→      const session = await logSession({
+   264→        patient_id: user.id,
+   265→        exercise_id: exercise.id,
+   266→        plan_id: assignment?.plan_id ?? activePlan?.id,
+   267→        assigned_exercise_id: assignment?.id,
+   268→        duration_seconds: Math.max(elapsed, 10),
+   269→        sets_completed: sets - 1 + (reps >= targetReps ? 1 : 0),
+   270→        reps_completed: reps,
+   271→        pain_level: pain,
+   272→        difficulty_rating: difficulty,
+   273→        status,
+   274→        notes: [
+   275→          flagged ? "Post-session check-in: too painful - advised contacting physiotherapist." : "",
+   276→          preFeeling === "need-assistance" ? "Pre-session check-in: needed assistance." : "",
+   277→          note.trim(),
+   278→        ].filter(Boolean).join(" ") || undefined,
+   279→      });
+   280→
+   281→      if (preRecord) await linkCheckInToSession(preRecord.id, session.id);
+   282→      if (postRecord) await linkCheckInToSession(postRecord.id, session.id);
+   283→      setPhase("done");
+   284→      speakDirect("Session saved. Great work today!");
+   285→    } finally { setSaving(false); }
+   286→  }
+   287→
+   288→  if (!exercise) {
+   289→    return (
+   290→      <AppShell role="patient" title="Exercise player">
+   291→        <div className="flex justify-center py-16"><Loader2 size={36} className="animate-spin text-brand" /></div>
+   292→      </AppShell>
+   293→    );
+   294→  }
+   295→
+   296→  const catColor = "#2E7D6B";
+   297→
+   298→  if (phase === "stopped") {
+   299→    return (
+   300→      <AppShell role="patient" title="Session stopped" maxWidth="max-w-2xl">
+   301→        <Card className="mx-auto text-center border-l-8 border-l-red-300">
+   302→          <span className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-red-50 text-red-500">
+   303→            <HeartCrack size={40} />
+   304→          </span>
+   305→          <h2 className="mt-4 text-2xl font-extrabold text-ink">We have stopped — your safety comes first</h2>
+   306→          <p className="mt-3 text-lg text-ink-soft">
+   307→            You reported that <strong>{exercise.name}</strong> feels too painful right now.
+   308→            This feedback has been recorded for your physiotherapist.
+   309→          </p>
+   310→          <div className="mt-5 rounded-2xl bg-cream p-5 text-left">
+   311→            <p className="flex items-start gap-2 text-base font-bold text-ink">
+   312→              <PhoneCall size={20} className="mt-0.5 shrink-0 text-brand" />
+   313→              Please contact your physiotherapist before trying this exercise again.
+   314→            </p>
+   315→            <p className="mt-2 text-sm text-ink-soft">
+   316→              If the pain is severe or sudden, seek medical help straight away. EasyMove will
+   317→              not change your rehabilitation plan — only your physiotherapist can do that.
+   318→            </p>
+   319→          </div>
+   320→          <div className="mt-6 flex flex-wrap justify-center gap-3">
+   321→            <Link href="/patient/dashboard"><Button size="lg">Back to home</Button></Link>
+   322→          </div>
+   323→        </Card>
+   324→      </AppShell>
+   325→    );
+   326→  }
+   327→
+   328→  if (phase === "stopped-post") {
+   329→    return (
+   330→      <AppShell role="patient" title="Thank you for telling us" maxWidth="max-w-2xl">
+   331→        <Card className="mx-auto text-center border-l-8 border-l-red-300">
+   332→          <span className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-red-50 text-red-500">
+   333→            <HeartCrack size={40} />
+   334→          </span>
+   335→          <h2 className="mt-4 text-2xl font-extrabold text-ink">Pain after exercise recorded</h2>
+   336→          <p className="mt-3 text-lg text-ink-soft">
+   337→            Your session was saved with a pain flag so your physiotherapist can review it.
+   338→          </p>
+   339→          <div className="mt-5 rounded-2xl bg-cream p-5 text-left">
+   340→            <p className="flex items-start gap-2 text-base font-bold text-ink">
+   341→              <PhoneCall size={20} className="mt-0.5 shrink-0 text-brand" />
+   342→              Please contact your physiotherapist and tell them how you feel.
+   343→            </p>
+   344→            <p className="mt-2 text-sm text-ink-soft">
+   345→              If the pain is severe or sudden, seek medical help straight away. EasyMove will
+   346→              not recommend other exercises or change your plan — your physiotherapist
+   347→              decides the next step.
+   348→            </p>
+   349→          </div>
+   350→          <div className="mt-6"><Link href="/patient/dashboard"><Button size="lg">Back to home</Button></Link></div>
+   351→        </Card>
+   352→      </AppShell>
+   353→    );
+   354→  }
+   355→
+   356→  if (phase === "done") {
+   357→    return (
+   358→      <AppShell role="patient" title="Session saved" maxWidth="max-w-2xl">
+   359→        <Card className="mx-auto text-center">
+   360→          <span className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-mint-soft text-mint-dark pulse-soft">
+   361→            <PartyPopper size={40} />
+   362→          </span>
+   363→          <h2 className="mt-4 text-2xl font-extrabold text-ink">Well done!</h2>
+   364→          <p className="mt-2 text-lg text-ink-soft">
+   365→            You moved for {formatDuration(Math.max(elapsed, 10))}. Your physiotherapist can see
+   366→            your progress and both check-ins.
+   367→          </p>
+   368→          <div className="mt-6 flex flex-wrap justify-center gap-3">
+   369→            <Link href="/patient/dashboard"><Button size="lg">Back to home</Button></Link>
+   370→            <Button size="lg" variant="secondary" onClick={() => {
+   371→              resetAll(); setPreFeeling(null); setPostFeeling(null); setNote(""); setPhase("checkin-pre");
+   372→            }}>
+   373→              <RotateCcw size={20} /> Practise again
+   374→            </Button>
+   375→          </div>
+   376→        </Card>
+   377→      </AppShell>
+   378→    );
+   379→  }
+   380→
+   381→  if (phase === "checkin-pre") {
+   382→    return (
+   383→      <AppShell role="patient" title="Quick check-in" maxWidth="max-w-3xl">
+   384→        <Card className="text-center">
+   385→          <div className="mx-auto aspect-[4/3] w-full max-w-sm overflow-hidden rounded-2xl" style={{ background: `${catColor}14` }}>
+   386→            <ExerciseIllustration pose={exercise.illustration} className="h-full w-full" />
+   387→          </div>
+   388→          <h2 className="mt-5 text-2xl font-extrabold text-ink">Before we begin: how do you feel?</h2>
+   389→          <p className="mt-1 mb-5 text-base text-ink-soft">
+   390→            About to start <strong>{exercise.name}</strong>. There are no wrong answers.
+   391→          </p>
+   392→          <div className="grid gap-3 sm:grid-cols-2">
+   393→            {FEELING_OPTIONS.map((opt) => (
+   394→              <button key={opt.key} onClick={() => submitPreCheckIn(opt.key)}
+   395→                className={cn("flex items-center gap-3 rounded-2xl border-2 bg-white p-4 text-left transition-all hover:scale-[1.02] cursor-pointer", opt.classes)}>
+   396→                {opt.icon}
+   397→                <span>
+   398→                  <span className="block font-extrabold">{opt.label}</span>
+   399→                  <span className="block text-xs opacity-80">{opt.desc}</span>
+   400→                </span>
+   401→              </button>
+   402→            ))}
+   403→          </div>
+   404→          <p className="mt-5 rounded-2xl bg-cream p-4 text-sm text-ink-soft">
+   405→            If anything ever feels too painful, we stop immediately and you should contact your
+   406→            physiotherapist. EasyMove never pushes through pain.
+   407→          </p>
+   408→          <Link href="/patient/dashboard" className="mt-4 inline-block">
+   409→            <Button variant="ghost" size="md">Not now — back to home</Button>
+   410→          </Link>
+   411→        </Card>
+   412→      </AppShell>
+   413→    );
+   414→  }
+   415→
+   416→  if (phase === "checkin-post") {
+   417→    return (
+   418→      <AppShell role="patient" title="Quick check-in" maxWidth="max-w-3xl">
+   419→        <Card className="text-center">
+   420→          <h2 className="text-2xl font-extrabold text-ink">How do you feel now?</h2>
+   421→          <p className="mt-1 mb-5 text-base text-ink-soft">
+   422→            Right after <strong>{exercise.name}</strong> — your answer helps your
+   423→            physiotherapist keep you safe.
+   424→          </p>
+   425→          <div className="grid gap-3 sm:grid-cols-2">
+   426→            {FEELING_OPTIONS.map((opt) => (
+   427→              <button key={opt.key} onClick={() => submitPostCheckIn(opt.key)}
+   428→                className={cn("flex items-center gap-3 rounded-2xl border-2 bg-white p-4 text-left transition-all hover:scale-[1.02] cursor-pointer", opt.classes)}>
+   429→                {opt.icon}
+   430→                <span>
+   431→                  <span className="block font-extrabold">{opt.label}</span>
+   432→                  <span className="block text-xs opacity-80">{opt.desc}</span>
+   433→                </span>
+   434→              </button>
+   435→            ))}
+   436→          </div>
+   437→        </Card>
+   438→      </AppShell>
+   439→    );
+   440→  }
+   441→
+   442→  if (phase === "save") {
+   443→    return (
+   444→      <AppShell role="patient" title="Save your session" maxWidth="max-w-2xl">
+   445→        <Card>
+   446→          <SectionTitle title="Almost done"
+   447→            subtitle={postFeeling ? `You reported: ${postFeeling.replace(/-/g, " ")}` : undefined}
+   448→            icon={<Save size={22} />} />
+   449→          <Field label={`Pain during exercise: ${pain}/10`} htmlFor="p-pain">
+   450→            <input id="p-pain" type="range" min={0} max={10} value={pain}
+   451→              onChange={(e) => setPain(Number(e.target.value))} className="w-full accent-brand" />
+   452→            <div className="flex justify-between text-xs text-ink-faint"><span>None</span><span>Worst</span></div>
+   453→          </Field>
+   454→          <Field label="How hard did it feel?" htmlFor="p-effort">
+   455→            <div className="flex gap-2">
+   456→              {[1, 2, 3, 4, 5].map((v) => (
+   457→                <button key={v} onClick={() => setDifficulty(v)} aria-pressed={difficulty === v}
+   458→                  className={cn("h-12 flex-1 rounded-2xl border-2 font-extrabold cursor-pointer transition-all",
+   459→                    difficulty >= v ? "border-lavender bg-lavender-soft text-lavender-dark" : "border-line bg-white text-ink-faint hover:border-lavender")}>
+   460→                  {v}
+   461→                </button>
+   462→              ))}
+   463→            </div>
+   464→          </Field>
+   465→          <Field label="Status" htmlFor="p-status">
+   466→            <div className="grid grid-cols-3 gap-2">
+   467→              {([ { key: "completed", label: "Completed" }, { key: "partial", label: "Partly done" }, { key: "skipped", label: "Skipped" } ] as const).map((s) => (
+   468→                <button key={s.key} onClick={() => setStatus(s.key)} aria-pressed={status === s.key}
+   469→                  className={cn("rounded-2xl border-2 px-2 py-3 font-bold text-ink cursor-pointer",
+   470→                    status === s.key ? "border-mint bg-mint-soft" : "border-line bg-white hover:border-brand")}>
+   471→                  {s.label}
+   472→                </button>
+   473→              ))}
+   474→            </div>
+   475→          </Field>
+   476→          <Field label="Note (optional)" htmlFor="p-note">
+   477→            <Textarea id="p-note" placeholder="Anything your physiotherapist should know?"
+   478→              value={note} onChange={(e) => setNote(e.target.value)} />
+   479→          </Field>
+   480→          <div className="flex justify-end gap-3">
+   481→            <Button variant="ghost" size="lg" onClick={() => setPhase("checkin-post")}>Back</Button>
+   482→            <Button size="lg" onClick={() => saveSession(postFeeling ?? undefined)} disabled={saving}>
+   483→              {saving ? <Loader2 size={20} className="animate-spin" /> : <Save size={20} />} Save session
+   484→            </Button>
+   485→          </div>
+   486→        </Card>
+   487→      </AppShell>
+   488→    );
+   489→  }
+   490→
+   491→  const timerDisplay = holdLeft !== null ? holdLeft : restLeft !== null ? restLeft : elapsed;
+   492→  const timerLabel = holdLeft !== null ? "HOLD" : restLeft !== null ? "REST" : running ? "ELAPSED" : "PAUSED";
+   493→  const currentStep = exercise.instructions[stepIndex];
+   494→
+   495→  return (
+   496→    <AppShell role="patient" title={exercise.name} subtitle={`Guided session ${neighbours.position ?? ""}`} maxWidth="max-w-7xl">
+   497→      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+   498→        <Button variant="secondary" size="md" disabled={!neighbours.prev}
+   499→          onClick={() => neighbours.prev && goToExercise(neighbours.prev)}>
+   500→          <ArrowLeft size={18} /> Previous exercise
+   501→        </Button>
+   502→        <div className="flex flex-wrap items-center gap-2">
+   503→          <Badge tone="teal">{targetSets} sets × {targetReps} reps{holdSec > 0 ? ` · hold ${holdSec}s` : ""}</Badge>
+   504→          <button onClick={() => { setVoiceOn((v) => !v); stopSpeech(); }}
+   505→            className={cn("flex items-center gap-2 rounded-2xl border-2 px-4 py-2 font-bold cursor-pointer transition-colors",
+   506→              voiceOn ? "border-brand bg-brand-soft text-brand" : "border-line bg-white text-ink-soft")}
+   507→            aria-pressed={voiceOn}>
+   508→            {voiceOn ? <Volume2 size={18} /> : <VolumeX size={18} />} Voice {voiceOn ? "on" : "off"}
+   509→          </button>
+   510→        </div>
+   511→        <Button variant="secondary" size="md" disabled={!neighbours.next}
+   512→          onClick={() => neighbours.next && goToExercise(neighbours.next)}>
+   513→          Next exercise <ArrowRight size={18} />
+   514→        </Button>
+   515→      </div>
+   516→
+   517→      <div className="grid gap-6 lg:grid-cols-5">
+   518→        <div className="space-y-4 lg:col-span-3">
+   519→          <Card className="p-4">
+   520→            <div className="flex gap-4">
+   521→              <div className="w-36 shrink-0 overflow-hidden rounded-2xl" style={{ background: `${catColor}14` }}>
+   522→                <ExerciseIllustration pose={exercise.illustration} className="h-full w-full" />
+   523→              </div>
+   524→              <div className="min-w-0">
+   525→                <div className="flex items-center justify-between gap-2">
+   526→                  <h2 className="text-xl font-extrabold text-ink">Step {stepIndex + 1} of {exercise.instructions.length}</h2>
+   527→                  <button onClick={readAllSteps}
+   528→                    className="flex items-center gap-1.5 rounded-xl bg-sky-soft px-3 py-1.5 text-sm font-bold text-sky-dark hover:brightness-95 cursor-pointer"
+   529→                    aria-label="Read all instructions aloud">
+   530→                    <Volume2 size={16} /> Read all
+   531→                  </button>
+   532→                </div>
+   533→                <p className="mt-2 text-lg font-bold leading-relaxed text-ink">{currentStep}</p>
+   534→                {exercise.breathing_guidance && (
+   535→                  <p className="mt-2 rounded-xl bg-sky-soft/70 px-3 py-2 text-sm text-ink-soft">
+   536→                    Breathing: {exercise.breathing_guidance}
+   537→                  </p>
+   538→                )}
+   539→                <div className="mt-3 flex flex-wrap gap-2">
+   540→                  <Button variant="secondary" size="md" onClick={() => goStep(-1)} disabled={stepIndex === 0}>
+   541→                    <ArrowLeft size={16} /> Prev
+   542→                  </Button>
+   543→                  <Button variant="secondary" size="md" onClick={() => goStep(1)}
+   544→                    disabled={stepIndex >= exercise.instructions.length - 1}>
+   545→                    Next <ArrowRight size={16} />
+   546→                  </Button>
+   547→                  <Button variant="ghost" size="md" onClick={readCurrentStep} aria-label="Read this step aloud">
+   548→                    <Volume2 size={16} /> Read step
+   549→                  </Button>
+   550→                </div>
+   551→              </div>
+   552→            </div>
+   553→          </Card>
+   554→
+   555→          <Card className="border-l-8 border-l-amber-300 bg-amber-50/60">
+   556→            <p className="text-base font-semibold text-ink">
+   557→              Stop immediately if you feel sharp pain, dizziness or shortness of breath — the
+   558→              check-in after the exercise will record it.
+   559→            </p>
+   560→          </Card>
+   561→
+   562→          <Card>
+   563→            <SectionTitle title="All instructions" subtitle="Tap any step to hear it spoken" icon={<TimerIcon size={22} />} />
+   564→            <ol className="space-y-2">
+   565→              {exercise.instructions.map((step, i) => (
+   566→                <li key={i}>
+   567→                  <button onClick={() => { setStepIndex(i); speakDirect(`Step ${i + 1}. ${step}`); }}
+   568→                    className={cn("flex w-full items-start gap-3 rounded-2xl p-3 text-left cursor-pointer transition-colors",
+   569→                      i === stepIndex ? "bg-brand-soft" : "hover:bg-cream")}>
+   570→                    <span className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-sm font-extrabold",
+   571→                      i === stepIndex ? "bg-brand text-white" : "bg-slate-200 text-ink-soft")}>{i + 1}</span>
+   572→                    <span className="text-base text-ink">{step}</span>
+   573→                  </button>
+   574→                </li>
+   575→              ))}
+   576→            </ol>
+   577→          </Card>
+   578→        </div>
+   579→
+   580→        <div className="space-y-4 lg:col-span-2">
+   581→          <Card className="text-center">
+   582→            <p className="text-sm font-bold uppercase tracking-wide text-ink-faint">{timerLabel}</p>
+   583→            <div className={cn("mx-auto mt-2 flex h-40 w-40 items-center justify-center rounded-full border-8 text-5xl font-extrabold tabular-nums",
+   584→              holdLeft !== null ? "border-lavender bg-lavender-soft text-lavender-dark pulse-soft"
+   585→                : restLeft !== null ? "border-sky bg-sky-soft text-sky-dark"
+   586→                  : running ? "border-brand-soft bg-white text-brand pulse-soft"
+   587→                    : "border-slate-200 bg-white text-ink")}
+   588→              role="timer" aria-live="polite"
+   589→              aria-label={`${timerLabel.toLowerCase()} timer: ${timerDisplay} seconds`}>
+   590→              {restLeft !== null ? mmss(restLeft) : timerDisplay}
+   591→              {(holdLeft !== null || (restLeft === null && elapsed > 0)) && (
+   592→                <span className="ml-1 text-base font-bold text-ink-faint">s</span>
+   593→              )}
+   594→            </div>
+   595→            <div className="mt-4 flex flex-wrap justify-center gap-2">
+   596→              <Button size="lg" onClick={toggleRun}>
+   597→                {running ? <Pause size={20} /> : <Play size={20} />}
+   598→                {!running && elapsed === 0 ? "Start" : running ? "Pause" : "Resume"}
+   599→              </Button>
+   600→              <Button variant="secondary" size="lg" onClick={resetAll} aria-label="Reset session">
+   601→                <RotateCcw size={20} /> Reset
+   602→              </Button>
+   603→            </div>
+   604→            <p className="mt-2 text-sm text-ink-soft">Total time: {formatDuration(elapsed)}</p>
+   605→          </Card>
+   606→
+   607→          <Card>
+   608→            <SectionTitle title="My counters" subtitle="Tap + after every repetition" />
+   609→            <div className="space-y-4">
+   610→              <div className="flex items-center justify-between rounded-2xl bg-cream p-4">
+   611→                <div>
+   612→                  <p className="text-base font-bold text-ink">Repetitions</p>
+   613→                  <p className="text-sm text-ink-soft">Set {Math.min(sets, targetSets)} of {targetSets} · target {targetReps}</p>
+   614→                </div>
+   615→                <div className="flex items-center gap-2">
+   616→                  <button onClick={() => setReps((r) => Math.max(0, r - 1))}
+   617→                    className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-ink ring-2 ring-line hover:ring-brand cursor-pointer"
+   618→                    aria-label="Remove one repetition"><Minus size={18} /></button>
+   619→                  <span className="w-10 text-center text-2xl font-extrabold text-brand tabular-nums">{reps}</span>
+   620→                  <button onClick={addRep}
+   621→                    className="flex h-12 w-12 items-center justify-center rounded-full bg-brand text-white hover:bg-brand-dark cursor-pointer"
+   622→                    aria-label="Add one repetition"><Plus size={18} /></button>
+   623→                </div>
+   624→              </div>
+   625→
+   626→              {holdSec > 0 && (
+   627→                <button onClick={() => { setHoldLeft(holdSec); speakDirect("Hold"); }}
+   628→                  className="flex w-full items-center justify-between rounded-2xl bg-lavender-soft p-4 text-left cursor-pointer hover:brightness-95">
+   629→                  <span className="flex items-center gap-2 font-bold text-lavender-dark"><Hourglass size={20} /> Hold timer ({holdSec}s)</span>
+   630→                  <span className="text-lg font-extrabold text-lavender-dark tabular-nums">{holdLeft !== null ? `${holdLeft}s` : "Tap"}</span>
+   631→                </button>
+   632→              )}
+   633→
+   634→              <div className="flex items-center justify-between rounded-2xl bg-cream p-4">
+   635→                <div>
+   636→                  <p className="text-base font-bold text-ink">Sets completed</p>
+   637→                  <p className="text-sm text-ink-soft">{sets - 1} done · {targetSets} planned</p>
+   638→                </div>
+   639→                <Button size="md" variant="mint" onClick={completeSet} disabled={reps === 0}>
+   640→                  <Coffee size={16} /> Finish set
+   641→                </Button>
+   642→              </div>
+   643→
+   644→              {restLeft !== null && sets <= targetSets && (
+   645→                <div className="rounded-2xl bg-sky-soft p-4 text-center">
+   646→                  <p className="font-bold text-sky-dark">Resting… {mmss(restLeft)}</p>
+   647→                  {sets <= targetSets - 1 && (
+   648→                    <Button size="md" variant="primary" className="mt-2" onClick={startNextSet}>
+   649→                      <Play size={16} /> Start set {sets + 1}
+   650→                    </Button>
+   651→                  )}
+   652→                </div>
+   653→              )}
+   654→            </div>
+   655→            <Button size="xl" variant="mint" className="mt-5 w-full" onClick={() => setPhase("checkin-post")}>
+   656→              <CheckCircle2 size={22} /> Finish & check in
+   657→            </Button>
+   658→          </Card>
+   659→        </div>
+   660→      </div>
+   661→
+   662→      <Modal open={confirmLeave !== null} onClose={() => setConfirmLeave(null)} title="Leave this exercise?">
+   663→        <p className="text-base text-ink-soft">
+   664→          Your timer will reset and this session will not be saved. Use "Finish &amp; check in"
+   665→          first if you want to keep the record.
+   666→        </p>
+   667→        <div className="mt-5 flex justify-end gap-3">
+   668→          <Button variant="ghost" size="lg" onClick={() => setConfirmLeave(null)}>Stay</Button>
+   669→          <Button size="lg" variant="danger" onClick={() => {
+   670→            const go = confirmLeave; setConfirmLeave(null); stopSpeech(); go?.();
+   671→          }}>
+   672→            Leave without saving
+   673→          </Button>
+   674→        </div>
+   675→      </Modal>
+   676→    </AppShell>
+   677→  );
+   678→}
+   679→
+   680→export default function PlayPage() {
+   681→  return (
+   682→    <Suspense fallback={<div className="min-h-screen bg-cream" />}>
+   683→      <RouteGuard allow={["patient", "caregiver"]}>
+   684→        <Player />
+   685→      </RouteGuard>
+   686→    </Suspense>
+   687→  );
+   688→}
+   689→

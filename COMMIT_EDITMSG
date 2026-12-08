@@ -1,0 +1,1 @@
+Final release prep: caregiver portal, physio feedback/reports/change history, admin versions+error monitoring, secured sync API (auth+scoping+validation+rate limits), encrypted backups, account deletion, clinical notices, Vitest+Playwright suites (40 unit + 59 E2E green)
